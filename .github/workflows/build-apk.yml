@@ -2,7 +2,7 @@ name: Сборка APK
 
 on:
   push:
-    branches: [ main, master ]
+    branches: [ main, master, 'preview/entry-braking' ]
   workflow_dispatch:        # позволяет запускать сборку вручную кнопкой
 
 jobs:
