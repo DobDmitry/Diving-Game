@@ -171,17 +171,49 @@ const MEET_PROG=["107B","207C","307C","407C","109C","209C"];
 /* ============ физика ============ */
 const G=9.81,SIMK=0.62;
 const K_OPEN=0.38,TAU=0.30,W_END=12;  /* скорость после отрыва без группировки */
-const OPEN_BRAKE=0.17;                 /* торможение в раскрытии, секунды полёта */
-const T_CLOSE_DUR=0.18;                /* выпрямление, секунды анимации */
-const CLOSE_BRAKE=T_CLOSE_DUR*SIMK;
-function easeBrake(t,dur){
- const u=clamp(t/dur,0,1);
- return 1-u*u*(3-2*u);
+const T_CLOSE_DUR=0.18;
+const OPEN_DUR=0.22;
+
+/* Плоское приближение: инерция сегментов относительно общего центра масс.
+   Суммарная масса нормирована. Каждый продолговатый сегмент — стержень,
+   а голова — масса в её центре. Ракурсное сокращение не меняет массу. */
+function somersaultI(p){
+ const [waist,shoulder]=torsoChain(p),a=p.torso+180-p.hip,b=a+p.knee;
+ const knee=pt(0,0,a,SEG.thigh),ankle=pt(knee[0],knee[1],b,SEG.shin);
+ const foot=pt(ankle[0],ankle[1],b-p.ank,SEG.foot);
+ const u=p.torso+p.spine+p.sh;
+ const elbow=pt(shoulder[0],shoulder[1],u,SEG.uarm);
+ const hand=pt(elbow[0],elbow[1],u+p.el,SEG.farm);
+ const head=pt(shoulder[0],shoulder[1],p.torso+p.spine+p.head,SEG.neck);
+ let x=0,y=0,q=0;
+ const mass=(a,b,m)=>{
+  const cx=(a[0]+b[0])/2,cy=(a[1]+b[1])/2;
+  x+=m*cx;y+=m*cy;
+  q+=m*(cx*cx+cy*cy+((a[0]-b[0])**2+(a[1]-b[1])**2)/12);
+ };
+ const pelvis=[0,0];
+ mass(pelvis,waist,0.24);mass(waist,shoulder,0.22);mass(head,head,0.08);
+ mass(pelvis,knee,0.22);mass(knee,ankle,0.12);mass(ankle,foot,0.03);
+ mass(shoulder,elbow,0.05);mass(elbow,hand,0.04);
+ return q-x*x-y*y;
 }
-/* При отпускании сохраняем текущую скорость, а не переключаем её скачком.
-   Остаток вращения гасится вместе с переходом в «стрелочку». */
-function openedW(w,t,closeAt){
- return (W_END+(w-W_END)*easeBrake(t,OPEN_BRAKE))*easeBrake(t-closeAt,CLOSE_BRAKE);
+/* Масштаб модели не антропометрический: компактная поза рисованного
+   скелета слишком широкая. Нормированная поправка усиливает различие
+   компактной позы и линии, не добавляя отдельного тормоза или таймера. */
+const I_LINE=somersaultI(POSES.line);
+function effectiveI(p){
+ const i=somersaultI(p);
+ return i*(0.22+0.78*i/I_LINE);
+}
+function openPose(d){return d.tw?POSES.twist:d.sty==="fw"?(d.pk?POSES.openFw:POSES.openTuck):POSES.openBk;}
+function openStagger(d){return d.tw||(d.pk?d.sty==="bk":d.sty==="fw")?OPEN_ST_LEGS:OPEN_ST;}
+/* Общая интерполяция для прогноза подсказки и последовательности поз. */
+function forecastPose(from,to,time,duration,stagger,out={}){
+ for(const c of CH){
+  const span=stagger[c],u=clamp(span?(time-span[0])/span[1]:time/duration,0,1);
+  out[c]=from[c]+(to[c]-from[c])*EASE.s(u);
+ }
+ return out;
 }
 /* Группировка не возникает мгновенно. На видео (109C, кадры 31–39) после отрыва
    спортсмен ещё вытянут и вращается медленно, и только потом складывается —
@@ -194,15 +226,11 @@ function openedW(w,t,closeAt){
    полёт без остатка и не успевали выйти. */
 const TAU_C=0.12;
 function tuckW(spd,t){return spd*(K_OPEN+(1-K_OPEN)*(1-Math.exp(-t/TAU_C)));}
-/* сколько градусов даст группировка за время T от начала складывания */
-function tuckRot(spd,T){
- return spd*(K_OPEN*T+(1-K_OPEN)*(T-TAU_C*(1-Math.exp(-T/TAU_C))));
-}
 /* общий множитель высоты выпрыгивания */
 const H_KICK=0.85;
 /* высота (м), на которой спортсмен начинает выпрямляться в «стрелочку» */
 const Y_LINE=3.0;
-let H0=10.32,Tg=0;
+let H0=10.32;
 /* зоны отталкивания: h — высота выпрыгивания, vx — уход от вышки, cap — потолок оценки, pen — базовый вычет */
 const zones=[
  {d:0.066,nm:"зелёная",h:1.00,vx:26,cap:10,pen:0},
@@ -214,34 +242,50 @@ const zones=[
 
 /* ============ мир и состояние ============ */
 H0=10+(footBottom(POSES.line)-comOf(POSES.line)[1])/PXM;
-/* Прогноз использует ту же кривую торможения, что и игровой цикл. */
-function lineRot(w,T,closeAt){
- const n=Math.max(1,Math.ceil(T*120)),h=T/n;
- let angle=0;
- for(let i=0;i<n;i++)angle+=openedW(w,(i+0.5)*h,closeAt)*h;
+/* Одна модель для полёта и подсказки: скорость меняется с инерцией позы,
+   которая растёт при выпрямлении. Скорость на отпускании непрерывна. */
+function openedW(moment,pose){return moment/effectiveI(pose);}
+function tuckedI(d){return effectiveI(d.pk?POSES.pike:POSES.tuck);}
+function openingMomentum(d,from,w){return Math.min(w*effectiveI(from),d.spd*d.compactI);}
+/* Сегменты анимируются не одновременно; угловая скорость следует за
+   оценкой инерции с откликом в долю длительности раскрытия. Это сглаживает
+   переоценку от резкого разгибания одного сустава в условном 2D-скелете.
+   Вытянутая поза даёт ненулевую скорость, а не остановку по высоте. */
+const INERTIA_RESPONSE=OPEN_DUR*SIMK*0.55;
+function openingPose(d,from){
+ const target=openPose(d);
+ if(d.tw)return target;
+ const i=effectiveI(target);
+ // Если игрок отпустил кнопку до окончания группировки, не сгибаем
+ // спортсмена заново только ради промежуточной позы раскрытия.
+ const fold=clamp((i-effectiveI(from))/Math.max(1,i-d.compactI),0,1);
+ return fold===1?target:forecastPose(POSES.line,target,fold,1,{});
+}
+function lineRot(d,from,w,T,closeAt){
+ const to=openingPose(d,from),st=openStagger(d),n=Math.max(1,Math.ceil(T*60)),h=T/n;
+ const atClose=forecastPose(from,to,closeAt/SIMK,OPEN_DUR,st);
+ const moment=openingMomentum(d,from,w),p={},blend=-Math.expm1(-h/INERTIA_RESPONSE);
+ let angle=0,speed=w;
+ for(let i=0;i<n;i++){
+  const t=(i+0.5)*h;
+  if(t<closeAt)forecastPose(from,to,t/SIMK,OPEN_DUR,st,p);
+  else forecastPose(atClose,POSES.line,(t-closeAt)/SIMK,T_CLOSE_DUR,CLOSE_ST,p);
+  const target=Math.min(w,openedW(moment,p));
+  const delta=(target-speed)*blend;
+  angle+=target*h-INERTIA_RESPONSE*delta;speed+=delta;
+ }
  return angle;
 }
 function fallTime(y,vy,height){
  return (vy+Math.sqrt(Math.max(0,vy*vy+2*G*(y-height))))/G;
 }
-/* скорость крутки задана таблицей REV; высота выхода из неё уже вытекает,
-   поэтому решаем обратную задачу — в какой момент надо раскрыться */
-{const flight=h=>{const v0=Math.sqrt(2*G*h);return (v0+Math.sqrt(v0*v0+2*G*(H0-0.15)))/G;};
- Tg=flight(H_KICK);
- dives.forEach(d=>{
-  d.spd=REV[d.sty+(d.pk?"B":"C")]*360;
-  /* У 4½ назад отметка выпрямления ниже: он позже раскрывается. */
-  d.yLine=d.num==="209C"?2.0:Y_LINE;
-  const hj=H_KICK*d.hk,T=flight(hj),v0=Math.sqrt(2*G*hj);
-  const closeT=fallTime(H0,v0,d.yLine);
-  let a=0,b=T;                                   /* бисекция по моменту раскрытия */
-  for(let i=0;i<44;i++){const m=(a+b)/2;
-   const angle=tuckRot(d.spd,m)+lineRot(tuckW(d.spd,m),T-m,Math.max(0,closeT-m));
-   if(angle<d.req*360)a=m;else b=m;}
-  d.tFlight=T;d.tOpen=(a+b)/2;d.tLineIdeal=T-d.tOpen;
-  d.tTw=d.tw/TW_REV;                             /* сколько секунд занимает сам винт */
-  d.yOpen=H0+v0*d.tOpen-G*d.tOpen*d.tOpen/2;
- });}
+dives.forEach(d=>{
+ d.spd=REV[d.sty+(d.pk?"B":"C")]*360;
+ d.compactI=tuckedI(d);
+ d.yLine=d.num==="209C"?2.0:Y_LINE;
+ d.tFlight=fallTime(H0,Math.sqrt(2*G*H_KICK*d.hk),0.15);
+});
+
 const RIP_OPEN=3.0;                       /* с какой высоты (м) открыто окно «входа» */
 let recs={},best=null,bestMeet=null,hints=true,snd=true;
 let sel=idxOf("107B"),curCls=1,mode="train";
@@ -251,7 +295,7 @@ let y=0,vy=0,rot=0,tucked=false,opened=false,x0=128,vx=0,tF=0,tGlob=0;
 let armsClosed=true,lineupT=0,tLine=0,tTuck=0,entryX=210,entryAng=0,uwT=0;
 /* twDeg — накрученный винт в градусах; растёт только в раскрытии, к выпрямлению замирает */
 let twDeg=0;
-let openW0=0,lineupStart=Infinity;
+let openW0=0,openMomentum=0,openSpeed=0;
 let ripUsed=false,ripQ=0,ripFlash=0;
 let drops=[],rings=[],jets=[],bubbles=[],foam=[],crown=[];
 const CARD_T=4.2;let cardT=0,cardScores=[],slow=1,shake=0;
@@ -324,7 +368,8 @@ function openErr(){
  const d=dives[sel],need=d.req*360-rot;
  const tRem=fallTime(y,vy,0.15);
  const closeAt=y<=d.yLine?0:fallTime(y,vy,d.yLine);
- return need-lineRot(tuckW(d.spd,tTuck),tRem,closeAt);
+ if(!tucked||!hints)return 0;
+ return need-lineRot(d,poseCur,tuckW(d.spd,tTuck),tRem,closeAt);
 }
 
 /* ============ цикл ============ */
@@ -361,15 +406,18 @@ function loop(ts){
   const s=dts*SIMK;tF+=s;
   vy-=G*s;y+=vy*s;
   const spd=dives[sel].spd;
-  rot+=(tucked?tuckW(spd,tTuck+s/2)
-               :opened?openedW(openW0,tLine+s/2,lineupStart)
-               :W_END+(spd*K_OPEN-W_END)*Math.exp(-tLine/TAU))*s;
+  if(opened){
+   const target=Math.min(openW0,openedW(openMomentum,poseCur));
+   const delta=(target-openSpeed)*-Math.expm1(-s/INERTIA_RESPONSE);
+   rot+=target*s-INERTIA_RESPONSE*delta;openSpeed+=delta;
+  }else rot+=(tucked?tuckW(spd,tTuck+s/2)
+                     :W_END+(spd*K_OPEN-W_END)*Math.exp(-tLine/TAU))*s;
   if(tucked)tTuck+=s;else tLine+=s;
   /* винт крутится только в раскрытии: до выхода его нет, после выпрямления он погашен */
   if(opened&&!armsClosed)twDeg=Math.min(dives[sel].tw*360,twDeg+TW_REV*360*s);
-  /* Кривая торможения и поза начинают выпрямление с одного кадра. */
-  if(opened&&!armsClosed&&y<=dives[sel].yLine){
-   armsClosed=true;lineupT=0;lineupStart=tLine;setPose(POSES.line,T_CLOSE_DUR,CLOSE_ST);
+  /* «Стрелочка» меняет позу, но не включает отдельный тормоз. */
+  if(opened&&!armsClosed&&(y<=dives[sel].yLine||(!dives[sel].tw&&!trans))){
+   armsClosed=true;lineupT=0;setPose(POSES.line,T_CLOSE_DUR,CLOSE_ST);
   }
   if(y<=0.15)enterWater();
  }else if(state==="entry"){
@@ -444,7 +492,7 @@ function launch(){
  y=H0;vy=Math.sqrt(2*G*z.h*H_KICK*dives[sel].hk);   /* высота выпрыгивания: зона × общий множитель × класс */
  x0=standX();vx=z.vx;tF=0;
  rot=0;tucked=isDown;opened=false;armsClosed=true;lineupT=0;tLine=0;tTuck=0;twDeg=0;
- openW0=0;lineupStart=Infinity;
+ openW0=0;openMomentum=0;openSpeed=0;
  ripUsed=false;ripQ=0;
  if(tucked)setPose(dives[sel].pk?POSES.pike:POSES.tuck,0.2,TUCK_ST);
  else setPose(POSES.line,0.22);
@@ -607,19 +655,11 @@ function press(){
 function release(){
  isDown=false;
  if(state==="flight"&&tucked){
-  openW0=tuckW(dives[sel].spd,tTuck);tLine=0;
-  tucked=false;opened=true;armsClosed=false;lineupT=0;
-  /* 1 и 4 класс раскрываются в уголок руки в стороны, 2 и 3 — в «лодочку» руки вдоль тела;
-     из группировки 1 и 4 класс уголка не показывают, а простреливают сразу в длину */
-  /* винтовые раскрываются сразу в прямое винтовое положение — уголка и «лодочки» в них нет */
   const d=dives[sel];
-  const open=d.tw?POSES.twist
-   :d.sty==="fw"?(d.pk?POSES.openFw:POSES.openTuck)
-   :POSES.openBk;
-  /* ноги ведут раскрытие у винтов, у складки 2 и 3 класса и у группировки 1 и 4:
-     там первыми выстреливают колени, а корпус доворачивает следом */
-  const legsLead=d.tw||(d.pk?d.sty==="bk":d.sty==="fw");
-  setPose(open,0.22,legsLead?OPEN_ST_LEGS:OPEN_ST);
+  openW0=tuckW(d.spd,tTuck);openSpeed=openW0;
+  openMomentum=openingMomentum(d,poseCur,openSpeed);tLine=0;
+  tucked=false;opened=true;armsClosed=false;lineupT=0;
+  setPose(openingPose(d,poseCur),OPEN_DUR,openStagger(d));
   sfxTone(340,0.24,0.035,"sine");
   $("actBtn").textContent=d.tw?"Винт пошёл":"Вход!";}
 }
