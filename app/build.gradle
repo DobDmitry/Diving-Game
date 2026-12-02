@@ -7,11 +7,11 @@ android {
     compileSdk 34
 
     defaultConfig {
-        applicationId "ru.fvvsr.diving10m"
+        applicationId "ru.fvvsr.diving10m.preview"
         minSdk 26
         targetSdk 34
-        versionCode 5
-        versionName "1.4"
+        versionCode 6
+        versionName "1.5-preview.1"
     }
 
     buildTypes {
